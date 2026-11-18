@@ -10,11 +10,17 @@ async function withRetry(operation, description, retries = 3, delay = 1500) {
       return await operation();
     } catch (error) {
       const msg = error.message || '';
+      // !empty is not transient - already handled in execute, but if bubbles up treat as success
+      if (msg.includes('!empty') || error.errno === 'UNKNOWNREPLY') {
+        return [];
+      }
       const isTransient =
         msg.includes('ECONNREFUSED') ||
         msg.includes('ETIMEDOUT') ||
         msg.includes('ECONNRESET') ||
         msg.includes('Timeout') ||
+        msg.includes('SOCKTMOUT') ||
+        msg.includes('socket hang up') ||
         msg.includes('Socket got disconnected');
 
       if (isTransient && attempt < retries) {
@@ -81,7 +87,17 @@ class MikrotikService {
     } catch (error) {
       const msg = error.message || '';
 
-      // For write ops, treat "no such item" or empty errors as non-fatal
+      // Empty reply means no results (e.g. print with filter returning 0) - not an error
+      // node-routeros throws "Tried to process unknown reply: !empty" with errno UNKNOWNREPLY
+      if (msg.includes('!empty') || error.errno === 'UNKNOWNREPLY') {
+        logger.info(`MikroTik [${description}]: empty result (0 items)`);
+        return [];
+      }
+      if (msg.includes('no such item') || msg.includes('already have')) {
+        logger.warn(`MikroTik [${description}]: ${msg} — treating as handled`);
+        return [];
+      }
+      // For write ops, these are also non-fatal
       if (isWriteOp && (msg.includes('no such item') || msg.includes('already have'))) {
         logger.warn(`MikroTik [${description}]: ${msg} — treating as handled`);
         return [];
@@ -366,31 +382,50 @@ class MikrotikService {
     }, `removeUser(${username})`);
   }
 
-  async deletePPPSecret(username) {
-    if (!username) throw new Error('username is required');
+  async deletePPPSecret(usernameOrId) {
+    if (!usernameOrId) throw new Error('username is required');
 
     return withRetry(async () => {
       let conn;
       try {
-        logger.info(`Deleting PPP secret for ${username}`);
+        logger.info(`Deleting PPP secret for ${usernameOrId}`);
         conn = await this.connect();
 
-        const { id } = await this.findItemId(conn, '/ppp/secret', 'name', username, `secret-print-${username}`);
+        let id = null;
+        // If looks like .id (starts with *), try direct .id lookup
+        if (String(usernameOrId).startsWith('*')) {
+          const { id: found } = await this.findItemId(conn, '/ppp/secret', '.id', usernameOrId, `secret-print-id-${usernameOrId}`);
+          id = found;
+          // fallback: try remove directly by .id
+          if (!id) {
+            try {
+              await this.execute(conn, '/ppp/secret/remove', [`=.id=${usernameOrId}`], `secret-remove-id-${usernameOrId}`, true);
+              logger.info(`PPP secret deleted by .id ${usernameOrId}`);
+              return { success: true, message: `PPP secret deleted for ${usernameOrId}` };
+            } catch (e) {
+              logger.warn(`Direct .id remove failed: ${e.message}`);
+            }
+          }
+        }
+        if (!id) {
+          const r = await this.findItemId(conn, '/ppp/secret', 'name', usernameOrId, `secret-print-${usernameOrId}`);
+          id = r.id;
+        }
         if (id) {
           await this.execute(
             conn, '/ppp/secret/remove', [`=.id=${id}`],
-            `secret-remove-${username}`, true
+            `secret-remove-${usernameOrId}`, true
           );
-          logger.info(`PPP secret deleted for ${username}`);
+          logger.info(`PPP secret deleted for ${usernameOrId}`);
         } else {
-          logger.info(`PPP secret not found for ${username}`);
+          logger.info(`PPP secret not found for ${usernameOrId}`);
         }
 
-        return { success: true, message: `PPP secret deleted for ${username}` };
+        return { success: true, message: `PPP secret deleted for ${usernameOrId}` };
       } finally {
         this.safeClose(conn);
       }
-    }, `deletePPPSecret(${username})`);
+    }, `deletePPPSecret(${usernameOrId})`);
   }
 
   async disconnectPPPUser(username) {
@@ -520,11 +555,16 @@ class MikrotikService {
         const { id } = await this.findItemId(conn, '/ppp/secret', 'name', name, `secret-print-${name}`);
 
         if (id) {
+          const keyMap = { callerId: 'caller-id', limitBytesIn: 'limit-bytes-in', limitBytesOut: 'limit-bytes-out' };
           const params = [`=.id=${id}`];
           for (const [key, value] of Object.entries(updates)) {
-            params.push(`=${key}=${value}`);
+            const rosKey = keyMap[key] || key;
+            if (value === undefined || value === null) continue;
+            params.push(`=${rosKey}=${value}`);
           }
           await this.execute(conn, '/ppp/secret/set', params, `secret-update-${name}`, true);
+        } else {
+          throw new Error(`PPP secret not found: ${name}`);
         }
 
         return { success: true, message: `PPP secret ${name} updated` };
@@ -648,6 +688,68 @@ class MikrotikService {
     }
   }
 
+  async addIPAddress(address, network, interfaceName) {
+    return withRetry(async () => {
+      let conn;
+      try {
+        conn = await this.connect();
+        const params = [`=address=${address}`, `=interface=${interfaceName}`];
+        if (network) params.push(`=network=${network}`);
+        await this.execute(conn, '/ip/address/add', params, 'ip-address-add', true);
+        return { success: true, message: `IP ${address} added to ${interfaceName}` };
+      } finally {
+        this.safeClose(conn);
+      }
+    }, 'addIPAddress');
+  }
+
+  async rebootSystem() {
+    return withRetry(async () => {
+      let conn;
+      try {
+        conn = await this.connect();
+        // Reboot is fire-and-forget; RouterOS closes connection immediately
+        try {
+          await conn.write('/system/reboot');
+        } catch (e) {
+          // Expected: connection drops on reboot
+          if (e.message && e.message.includes('timeout')) {
+            return { success: true, message: 'Reboot initiated' };
+          }
+          throw e;
+        }
+        return { success: true, message: 'Reboot initiated' };
+      } finally {
+        this.safeClose(conn);
+      }
+    }, 'rebootSystem');
+  }
+
+  async setWirelessEnabled(interfaceName, enabled) {
+    return withRetry(async () => {
+      let conn;
+      try {
+        conn = await this.connect();
+        const { id } = await this.findItemId(conn, '/interface/wireless', 'name', interfaceName, `wireless-print-${interfaceName}`);
+        // Also try /interface for hEX (no wireless)
+        let targetId = id;
+        if (!targetId) {
+          const r = await this.findItemId(conn, '/interface', 'name', interfaceName, `interface-print-${interfaceName}`);
+          targetId = r.id;
+          if (targetId) {
+            await this.execute(conn, '/interface/set', [`=.id=${targetId}`, enabled ? '=disabled=no' : '=disabled=yes'], `wireless-${enabled?'enable':'disable'}-${interfaceName}`, true);
+            return { success: true, message: `Interface ${interfaceName} ${enabled?'enabled':'disabled'}` };
+          }
+          throw new Error(`Wireless interface not found: ${interfaceName}`);
+        }
+        await this.execute(conn, '/interface/wireless/set', [`=.id=${targetId}`, enabled ? '=disabled=no' : '=disabled=yes'], `wireless-${enabled?'enable':'disable'}-${interfaceName}`, true);
+        return { success: true, message: `Wireless ${interfaceName} ${enabled?'enabled':'disabled'}` };
+      } finally {
+        this.safeClose(conn);
+      }
+    }, `setWirelessEnabled(${interfaceName},${enabled})`);
+  }
+
   // ==================== QUEUE MANAGEMENT ====================
 
   async getSimpleQueues() {
@@ -675,9 +777,13 @@ class MikrotikService {
       let conn;
       try {
         conn = await this.connect();
+        const keyMap = { maxLimit: 'max-limit', burstLimit: 'burst-limit', burstThreshold: 'burst-threshold', burstTime: 'burst-time' };
         const params = [];
         for (const [key, value] of Object.entries(queueData)) {
-          params.push(`=${key}=${value}`);
+          const rosKey = keyMap[key] || key;
+          // skip empty or undefined
+          if (value === undefined || value === null || value === '') continue;
+          params.push(`=${rosKey}=${value}`);
         }
         await this.execute(conn, '/queue/simple/add', params, 'queue-simple-add', true);
         return { success: true, message: 'Simple queue created successfully' };
@@ -692,9 +798,12 @@ class MikrotikService {
       let conn;
       try {
         conn = await this.connect();
+        const keyMap = { maxLimit: 'max-limit', burstLimit: 'burst-limit', burstThreshold: 'burst-threshold', burstTime: 'burst-time' };
         const params = [`=.id=${id}`];
         for (const [key, value] of Object.entries(updates)) {
-          params.push(`=${key}=${value}`);
+          const rosKey = keyMap[key] || key;
+          if (value === undefined || value === null || value === '') continue;
+          params.push(`=${rosKey}=${value}`);
         }
         await this.execute(conn, '/queue/simple/set', params, `queue-simple-update-${id}`, true);
         return { success: true, message: `Simple queue ${id} updated` };

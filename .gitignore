@@ -65,3 +65,9 @@ Thumbs.db
 
 # PM2
 .pm2/
+scripts/google-credentials.json
+.env
+.env.*
+.env.bak*
+google-credentials.json
+scripts/google-credentials.json

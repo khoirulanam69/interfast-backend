@@ -11,9 +11,14 @@ const logsRoutes = require("./routes/logs");
 const authRoutes = require("./routes/auth");
 const { authenticateToken } = require("./middleware/auth");
 const databaseRoutes = require("./routes/database");
+const voiceRoutes = require("./routes/voice");
+const hermesVoiceRoutes = require("./routes/hermesVoice");
 const errorHandler = require("./middleware/errorHandler");
 const { validateConfig } = require("./utils/validation");
 const { initializePaymentScheduler } = require("./scheduler/paymentScheduler");
+const { initializeBillingReminderScheduler } = require("./scheduler/billingReminderScheduler");
+const { initializeQueueSnapshotScheduler } = require("./scheduler/queueSnapshotScheduler");
+const { initializeUpsellBroadcastScheduler } = require("./scheduler/upsellBroadcastScheduler");
 const {
   initializeExpiredUserScheduler,
 } = require("./scheduler/expiredUserScheduler");
@@ -88,6 +93,8 @@ app.use("/api/auth", authRoutes);
 app.use("/api/mikrotik", authenticateToken, mikrotikRoutes);
 app.use("/api/logs", authenticateToken, logsRoutes);
 app.use("/db", authenticateToken, databaseRoutes);
+app.use("/api/voice", voiceRoutes);
+app.use("/api/hermes", hermesVoiceRoutes);
 app.use("/cron", require("./routes/cronRoute"));
 
 // 404 handler
@@ -119,6 +126,9 @@ app.listen(PORT, "127.0.0.1", () => {
   // Initialize schedulers
   initializePaymentScheduler();
   initializeExpiredUserScheduler();
+  initializeBillingReminderScheduler();
+  initializeQueueSnapshotScheduler();
+  initializeUpsellBroadcastScheduler();
 });
 
 module.exports = app;

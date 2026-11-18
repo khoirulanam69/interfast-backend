@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const db = require('../config/database');
 const logger = require('../utils/logger');
+const mikrotikService = require('../services/mikrotikService');
 
 // ==================== USERS ====================
 
@@ -52,7 +53,7 @@ router.get('/users/nik/:nik', async (req, res) => {
   }
 });
 
-// Create user
+// Create user (auto-sync to MikroTik PPP secret)
 router.post('/users', async (req, res) => {
   try {
     const {
@@ -60,6 +61,40 @@ router.post('/users', async (req, res) => {
       phone, package: pkg, price, referred_by, installation_date,
       expired_date, username_dial, password_pppoe, payment_status, user_status
     } = req.body;
+
+    if (!nik || !name || !username_dial) {
+      return res.status(400).json({ success: false, error: 'nik, name, username_dial wajib diisi' });
+    }
+
+    // Validate package -> profile mapping
+    const allowedProfiles = ['starter', 'pro', 'gamers'];
+    const profile = (pkg || 'starter').toString().toLowerCase();
+    if (!allowedProfiles.includes(profile)) {
+      return res.status(400).json({ success: false, error: `Package invalid. Allowed: ${allowedProfiles.join(', ')}` });
+    }
+
+    // Auto-fill price from package if not supplied
+    let finalPrice = price;
+    if (!finalPrice) {
+      try {
+        const pr = await db.query('SELECT price FROM packages WHERE LOWER(name)=$1 LIMIT 1', [profile]);
+        if (pr.rows.length > 0) finalPrice = pr.rows[0].price;
+      } catch (e) { /* ignore */ }
+    }
+    if (!finalPrice) {
+      const defaults = { starter: 100000, pro: 140000, gamers: 180000 };
+      finalPrice = defaults[profile] || 100000;
+    }
+
+    // Default dates if not supplied
+    let finalInstallationDate = installation_date;
+    let finalExpiredDate = expired_date;
+    if (!finalInstallationDate) finalInstallationDate = new Date().toISOString().split('T')[0];
+    if (!finalExpiredDate) {
+      const d = new Date(finalInstallationDate);
+      d.setMonth(d.getMonth() + 1);
+      finalExpiredDate = d.toISOString().split('T')[0];
+    }
 
     const result = await db.query(
       `INSERT INTO users (
@@ -70,20 +105,43 @@ router.post('/users', async (req, res) => {
       RETURNING *`,
       [
         nik, name, address, rt_rw, village, city, province, country || 'Indonesia',
-        phone, pkg, price, referred_by || null,
-        installation_date, expired_date, username_dial, password_pppoe,
+        phone, pkg, finalPrice, referred_by || null,
+        finalInstallationDate, finalExpiredDate, username_dial, password_pppoe,
         payment_status || 'Unpaid', user_status || 'Active'
       ]
     );
 
-    res.status(201).json({ success: true, data: result.rows[0] });
+    const newUser = result.rows[0];
+
+    // Auto-create PPP secret in MikroTik with 8s timeout - DB success even if MikroTik slow
+    let mikrotik = { attempted: false };
+    if (username_dial && password_pppoe) {
+      mikrotik.attempted = true;
+      try {
+        const mkPromise = mikrotikService.createPPPSecret(username_dial, password_pppoe, profile);
+        // prevent unhandled rejection when timeout wins
+        mkPromise.catch(() => {});
+        const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('MikroTik timeout 8s - user tetap tersimpan di DB, silakan sync manual via /api/mikrotik/user/create-secret')), 8000));
+        const mkRes = await Promise.race([mkPromise, timeoutPromise]);
+        mikrotik = { ...mikrotik, success: true, ...mkRes };
+        logger.info(`Auto PPP secret created for ${username_dial} profile ${profile}`);
+      } catch (mkErr) {
+        mikrotik = { attempted: true, success: false, error: mkErr.message };
+        logger.warn(`Auto PPP secret failed for ${username_dial}: ${mkErr.message}`);
+      }
+    } else {
+      mikrotik = { attempted: false, success: false, error: 'username_dial/password_pppoe kosong, skip MikroTik' };
+    }
+
+    res.status(201).json({ success: true, data: newUser, mikrotik });
   } catch (error) {
     logger.error('Error creating user:', error);
-    res.status(500).json({ success: false, error: error.message });
+    const isUnique = error.message && (error.message.includes('duplicate') || error.message.includes('unique'));
+    res.status(isUnique ? 409 : 500).json({ success: false, error: error.message });
   }
 });
 
-// Update user
+// Update user (auto-sync MikroTik if username/password/package changed)
 router.put('/users/:id', async (req, res) => {
   try {
     const { id } = req.params;
@@ -94,6 +152,13 @@ router.put('/users/:id', async (req, res) => {
     const values = Object.values(updates);
     const setClause = keys.map((key, i) => `${key} = $${i + 1}`).join(', ');
     
+    // Fetch old user for diff
+    const oldRes = await db.query('SELECT username_dial, password_pppoe, package FROM users WHERE id = $1', [id]);
+    if (oldRes.rows.length === 0) {
+      return res.status(404).json({ success: false, error: 'User not found' });
+    }
+    const oldUser = oldRes.rows[0];
+
     const result = await db.query(
       `UPDATE users SET ${setClause}, updated_at = NOW() WHERE id = $${keys.length + 1} RETURNING *`,
       [...values, id]
@@ -103,24 +168,69 @@ router.put('/users/:id', async (req, res) => {
       return res.status(404).json({ success: false, error: 'User not found' });
     }
 
-    res.json({ success: true, data: result.rows[0] });
+    const newUser = result.rows[0];
+
+    // Auto-sync MikroTik if relevant fields changed
+    const usernameChanged = updates.username_dial && updates.username_dial !== oldUser.username_dial;
+    const passwordChanged = !!updates.password_pppoe;
+    const packageChanged = updates.package && updates.package.toString().toLowerCase() !== (oldUser.package || '').toString().toLowerCase();
+    const statusChanged = !!updates.user_status || !!updates.payment_status;
+
+    let mikrotik = { attempted: false };
+    const withMkTimeout = (p) => { p.catch(()=>{}); return Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('MikroTik timeout 8s')), 8000))]); };
+    try {
+      if (usernameChanged) {
+        const profile = (newUser.package || 'starter').toString().toLowerCase();
+        const pwd = newUser.password_pppoe || oldUser.password_pppoe;
+        const r = await withMkTimeout(mikrotikService.regenerateUserCredentials(oldUser.username_dial, newUser.username_dial, pwd, profile));
+        mikrotik = { attempted: true, action: 'regenerate', ...r };
+      } else if (passwordChanged || packageChanged) {
+        const profile = (newUser.package || 'starter').toString().toLowerCase();
+        const r = await withMkTimeout(mikrotikService.createPPPSecret(newUser.username_dial, newUser.password_pppoe, profile));
+        mikrotik = { attempted: true, action: 'update-secret', ...r };
+      } else if (statusChanged && newUser.username_dial) {
+        const st = newUser.user_status;
+        if (st === 'Active' || st === 'Inactive' || st === 'Terminate') {
+          const r = await withMkTimeout(mikrotikService.updateUserStatus(newUser.username_dial, st));
+          mikrotik = { attempted: true, action: 'update-status', ...r };
+        }
+      }
+    } catch (mkErr) {
+      mikrotik = { attempted: true, success: false, error: mkErr.message };
+      logger.warn(`Auto MikroTik sync failed for ${newUser.username_dial}: ${mkErr.message}`);
+    }
+
+    res.json({ success: true, data: newUser, mikrotik });
   } catch (error) {
     logger.error('Error updating user:', error);
     res.status(500).json({ success: false, error: error.message });
   }
 });
 
-// Delete user
+// Delete user (auto-remove PPP secret)
 router.delete('/users/:id', async (req, res) => {
   try {
     const { id } = req.params;
+    const oldRes = await db.query('SELECT username_dial FROM users WHERE id = $1', [id]);
+    const username = oldRes.rows[0]?.username_dial;
     const result = await db.query('DELETE FROM users WHERE id = $1 RETURNING *', [id]);
 
     if (result.rows.length === 0) {
       return res.status(404).json({ success: false, error: 'User not found' });
     }
 
-    res.json({ success: true, data: result.rows[0] });
+    let mikrotik = { attempted: false };
+    if (username) {
+      try {
+        const r = await Promise.race([mikrotikService.deletePPPSecret(username), new Promise((_, rej) => setTimeout(() => rej(new Error('MikroTik timeout 8s')), 8000))]);
+        mikrotik = { attempted: true, ...r };
+      } catch (mkErr) {
+        mikrotik = { attempted: true, success: false, error: mkErr.message };
+        logger.warn(`Auto delete PPP secret failed for ${username}: ${mkErr.message}`);
+      }
+    }
+
+    res.json({ success: true, data: result.rows[0], mikrotik });
   } catch (error) {
     logger.error('Error deleting user:', error);
     res.status(500).json({ success: false, error: error.message });
